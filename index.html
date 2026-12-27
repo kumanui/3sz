@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3sz 圧縮ツール</title>
+<style>
+:root{--bg:#eef1f7;--card:#fff;--ink:#1b2340;--sub:#596080;--line:#3b55d9;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#131829;--card:#1d2440;--ink:#e8ebfa;--sub:#a3abcc;--line:#8fa2ff;color-scheme:dark}}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:"BIZ UDPGothic","Hiragino Sans",sans-serif;line-height:1.7}
+main{max-width:560px;margin:auto;padding:24px 16px}
+h1{margin:0;font-size:2rem}
+p{color:var(--sub);margin:4px 0 16px}
+label{display:block;border:2px dashed var(--line);border-radius:12px;background:var(--card);padding:36px 16px;text-align:center;cursor:pointer}
+label:focus-within,label.over{border-style:solid}
+input{position:absolute;opacity:0;width:1px}
+#out{margin-top:16px;white-space:pre-wrap;overflow-wrap:anywhere}
+a{display:inline-block;margin-top:8px;padding:10px 20px;border-radius:8px;background:var(--line);color:var(--bg);text-decoration:none;font-weight:bold}
+</style>
+</head>
+<body>
+<main>
+<h1>3sz</h1>
+<p>差分 → LZ77 → ハフマンの3段圧縮。ファイルを入れると圧縮し、.3sz を入れると元に戻します。処理はすべて端末内で行います。</p>
+<label id="drop">ファイルを選ぶか、ここにドロップ<input type="file" id="file"></label>
+<div id="out" role="status"></div>
+</main>
+<script>
+const MAX = 30 * 1024 * 1024;
+const enc = new TextEncoder(), dec = new TextDecoder();
+
+function crc32(d){
+  const t = new Uint32Array(256);
+  for(let i=0;i<256;i++){let c=i;for(let k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[i]=c}
+  let c=-1;for(const b of d)c=t[(c^b)&255]^(c>>>8);
+  return (c^-1)>>>0;
+}
+// 1段目：差分
+const delta = d => d.map((v,i)=>i?v-d[i-1]:v);
+function undelta(d){for(let i=1;i<d.length;i++)d[i]+=d[i-1];return d}
+
+// 2段目：LZ77（8項目ごとに目印1バイト）
+function lzPack(d){
+  const n=d.length, o=new Uint8Array(n+(n>>3)+16);
+  const head=new Int32Array(65536).fill(-1), prev=new Int32Array(n);
+  const hash=i=>((d[i]<<8)^(d[i+1]<<4)^d[i+2])&65535;
+  const add=i=>{if(i+2<n){const h=hash(i);prev[i]=head[h];head[h]=i}};
+  let p=0,flag=0,bit=8;
+  for(let i=0;i<n;){
+    if(bit===8){flag=p++;bit=0}
+    let len=0,off=0;
+    if(i+2<n){
+      for(let j=head[hash(i)],tries=64;j>=0&&i-j<=65535&&tries--;j=prev[j]){
+        let l=0;while(l<258&&i+l<n&&d[j+l]===d[i+l])l++;
+        if(l>len){len=l;off=i-j;if(l===258)break}
+      }
+    }
+    if(len>=4){o[flag]|=1<<bit;o[p++]=off>>8;o[p++]=off;o[p++]=len-3}
+    else{len=1;o[p++]=d[i]}
+    bit++;
+    while(len--)add(i++);
+  }
+  return o.subarray(0,p);
+}
+function lzUnpack(s,size){
+  const o=new Uint8Array(size);let p=0,i=0;
+  while(i<size){
+    if(p>=s.length)throw 0;
+    const f=s[p++];
+    for(let b=0;b<8&&i<size;b++){
+      if(f>>b&1){
+        const off=s[p]<<8|s[p+1];let len=s[p+2]+3;p+=3;
+        if(p>s.length||!off||off>i||i+len>size)throw 0;
+        while(len--){o[i]=o[i-off];i++}
+      }else{if(p>=s.length)throw 0;o[i++]=s[p++]}
+    }
+  }
+  return o;
+}
+// 3段目：正準ハフマン（符号長は最大15）
+function lengths(data){
+  let f=new Array(256).fill(0);for(const b of data)f[b]++;
+  for(;;){
+    let q=f.map((w,s)=>({w,s})).filter(x=>x.w);
+    const len=new Uint8Array(256);
+    if(q.length===1){len[q[0].s]=1;return len}
+    while(q.length>1){
+      q.sort((a,b)=>b.w-a.w);
+      const a=q.pop(),b=q.pop();q.push({w:a.w+b.w,a,b});
+    }
+    let max=0;
+    (function walk(x,d){if(!x)return;if(x.a){walk(x.a,d+1);walk(x.b,d+1)}else{len[x.s]=d;max=Math.max(max,d)}})(q[0],0);
+    if(max<=15)return len;
+    f=f.map(w=>w?(w>>1)||1:0);
+  }
+}
+function canon(len){
+  const order=[...len.keys()].filter(s=>len[s]).sort((a,b)=>len[a]-len[b]||a-b);
+  let c=0,l=0;
+  return order.map(s=>{c<<=len[s]-l;l=len[s];return{s,l,c:c++}});
+}
+function huffPack(data){
+  const len=lengths(data), code=[];
+  for(const x of canon(len))code[x.s]=x;
+  const o=new Uint8Array(132+data.length*2+2);
+  new DataView(o.buffer).setUint32(0,data.length);
+  for(let i=0;i<256;i++)o[4+(i>>1)]|=len[i]<<(i&1?0:4);
+  let p=132,buf=0,n=0;
+  for(const b of data){
+    const {c,l}=code[b];buf=(buf<<l)|c;n+=l;
+    while(n>=8){n-=8;o[p++]=buf>>n}
+  }
+  if(n)o[p++]=buf<<(8-n);
+  return o.slice(0,p);
+}
+function huffUnpack(s,size){
+  if(s.length<132)throw 0;
+  const n=new DataView(s.buffer,s.byteOffset).getUint32(0);
+  if(n>size+(size>>3)+16)throw 0;
+  const len=new Uint8Array(256);
+  for(let i=0;i<256;i++)len[i]=s[4+(i>>1)]>>(i&1?0:4)&15;
+  const map=new Map(canon(len).map(x=>[x.l<<16|x.c,x.s]));
+  const o=new Uint8Array(n);let c=0,l=0,i=0;
+  for(let p=132;p<s.length&&i<n;p++)for(let k=7;k>=0&&i<n;k--){
+    c=c<<1|(s[p]>>k&1);l++;
+    const v=map.get(l<<16|c);
+    if(v!==undefined){o[i++]=v;c=l=0}else if(l>15)throw 0;
+  }
+  if(i<n)throw 0;
+  return o;
+}
+// .3sz = "3SZ1" 方式1B 元サイズ4B CRC4B 名前長2B 名前 本体
+function compress(d,name){
+  let method=0,body=d;
+  for(const [m,src] of [[1,d],[2,delta(d)]]){   // 1=差分なし 2=差分あり
+    const c=huffPack(lzPack(src));
+    if(c.length<body.length){method=m;body=c}
+  }
+  const nm=enc.encode(name), o=new Uint8Array(15+nm.length+body.length), v=new DataView(o.buffer);
+  o.set(enc.encode("3SZ1"));o[4]=method;v.setUint32(5,d.length);v.setUint32(9,crc32(d));v.setUint16(13,nm.length);
+  o.set(nm,15);o.set(body,15+nm.length);
+  return o;
+}
+function decompress(f){
+  const v=new DataView(f.buffer), method=f[4], size=v.getUint32(5), nl=v.getUint16(13);
+  if(method>2||size>MAX||15+nl>f.length)throw 0;
+  const body=f.subarray(15+nl);
+  let d=method?lzUnpack(huffUnpack(body,size),size):body;
+  if(method===2)d=undelta(d);
+  if(d.length!==size||crc32(d)!==v.getUint32(9))throw 0;
+  return {data:d,name:dec.decode(f.subarray(15,15+nl)).replace(/[\/\\:*?"<>|]/g,"_")||"restored"};
+}
+
+const out=document.getElementById("out"), drop=document.getElementById("drop"), input=document.getElementById("file");
+let url;
+async function run(file){
+  if(!file)return;
+  if(file.size>MAX+70000){out.textContent="30MBまでのファイルを選んでください。";return}
+  out.textContent="処理中…";
+  await new Promise(r=>setTimeout(r,30));
+  try{
+    const d=new Uint8Array(await file.arrayBuffer());
+    let result,name,msg;
+    if(d.length>=15&&dec.decode(d.subarray(0,4))==="3SZ1"){
+      ({data:result,name}=decompress(d));
+      msg=`復元しました（${result.length.toLocaleString()} バイト、内容の一致を確認済み）`;
+    }else{
+      if(d.length>MAX){out.textContent="30MBまでのファイルを選んでください。";return}
+      result=compress(d,file.name);name=file.name+".3sz";
+      const back=decompress(result).data;
+      if(back.length!==d.length||back.some((b,i)=>b!==d[i]))throw 0;
+      const r=d.length?(result.length/d.length*100).toFixed(1):"—";
+      msg=`圧縮しました\n${d.length.toLocaleString()} → ${result.length.toLocaleString()} バイト（元の ${r}%）`;
+      if(result[4]===0)msg+="\nこれ以上小さくならないため、そのまま格納しました。";
+    }
+    URL.revokeObjectURL(url);
+    url=URL.createObjectURL(new Blob([result]));
+    const a=document.createElement("a");
+    a.href=url;a.download=name;a.textContent=name+" を保存";
+    out.textContent=msg+"\n";out.append(a);
+  }catch(e){
+    out.textContent="処理できませんでした。ファイルが壊れているか、対応していない形式です。";
+  }
+}
+input.onchange=()=>{run(input.files[0]);input.value=""};
+drop.ondragover=e=>{e.preventDefault();drop.classList.add("over")};
+drop.ondragleave=()=>drop.classList.remove("over");
+drop.ondrop=e=>{e.preventDefault();drop.classList.remove("over");run(e.dataTransfer.files[0])};
+</script>
+</body>
+</html>
